@@ -13,7 +13,7 @@ func TestNewDictEncoderBaseAndDifferences(t *testing.T) {
 	e := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
 		name("Differences"):  array{int64(65), name("Alpha"), name("Beta")},
-	}), false)
+	}), Font{})
 
 	// Codes covered by Differences: 65 -> /Alpha, 66 -> /Beta (consecutive names).
 	if got := e.Decode("AB"); got != "ΑΒ" {
@@ -31,7 +31,7 @@ func TestNewDictEncoderDifferencesGap(t *testing.T) {
 	e := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
 		name("Differences"):  array{int64(65), name("Alpha"), int64(67), name("Beta")},
-	}), false)
+	}), Font{})
 	if got := e.Decode("ABC"); got != "ΑBΒ" {
 		t.Fatalf("Decode(ABC) = %q, want %q (66 keeps base value)", got, "ΑBΒ")
 	}
@@ -42,7 +42,7 @@ func TestNewDictEncoderOutOfRangeCode(t *testing.T) {
 	e := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
 		name("Differences"):  array{int64(300), name("Alpha"), int64(-1), name("Beta"), int64(65), name("Gamma"), int64(1<<32 + 65), name("Alpha")},
-	}), false)
+	}), Font{})
 	if got := e.Decode("A"); got != "Γ" {
 		t.Fatalf("Decode(A) = %q, want %q (valid entry after out-of-range ones)", got, "Γ")
 	}
@@ -52,7 +52,7 @@ func TestNewDictEncoderOutOfRangeCode(t *testing.T) {
 	e2 := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
 		name("Differences"):  array{int64(-1), name("Alpha"), name("Beta")},
-	}), false)
+	}), Font{})
 	if got := e2.Decode("\x00"); got != "Β" {
 		t.Fatalf("Decode(0x00) = %q, want %q (resynced after out-of-range start)", got, "Β")
 	}
@@ -63,7 +63,7 @@ func TestNewDictEncoderNotdef(t *testing.T) {
 	e := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
 		name("Differences"):  array{int64(65), name(".notdef")},
-	}), false)
+	}), Font{})
 	if got := e.Decode("A"); got != string(noRune) {
 		t.Fatalf("Decode(A) = %q, want %q (noRune for /.notdef)", got, string(noRune))
 	}
@@ -72,7 +72,7 @@ func TestNewDictEncoderNotdef(t *testing.T) {
 func TestNewDictEncoderDefaultBaseIsStandard(t *testing.T) {
 	// Without BaseEncoding the default is StandardEncoding, where 0x27 is
 	// quoteright (U+2019), not the apostrophe of PDFDocEncoding/WinAnsi.
-	e := newDictEncoder(testValue(dict{}), false)
+	e := newDictEncoder(testValue(dict{}), Font{})
 	if got := e.Decode("'"); got != "’" {
 		t.Fatalf("Decode(0x27) = %q, want %q (quoteright in StandardEncoding)", got, "’")
 	}
@@ -110,9 +110,10 @@ func TestSymbolicFontDifferencesWithoutBaseEncoding(t *testing.T) {
 	}
 
 	// An explicit BaseEncoding is honored even for symbolic fonts.
+	symbolic := font(4)
 	e := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
-	}), true)
+	}), *symbolic)
 	if got := e.Decode("\x80"); got != "€" {
 		t.Fatalf("Decode(0x80) = %q, want %q (explicit WinAnsi base)", got, "€")
 	}
@@ -122,7 +123,7 @@ func TestSymbolicFontDifferencesWithoutBaseEncoding(t *testing.T) {
 	// treated as absent.
 	e = newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("StandardEncoding"),
-	}), true)
+	}), *symbolic)
 	if got := e.Decode("'"); got != "’" {
 		t.Fatalf("Decode(0x27) = %q, want %q (explicit StandardEncoding base)", got, "’")
 	}
@@ -250,6 +251,12 @@ func TestPartialToUnicode(t *testing.T) {
 			"\x00A\x00BA\x00", "ABX"},
 		{"GBK narrow codespace", "/Encoding /GBK-EUC-V", "1 begincodespacerange <a8d3> <a8d3> endcodespacerange\n1 beginbfchar <a8d3> <0058> endbfchar",
 			"\xcd\xa8\xd3\xc3\xa8\xd3", "通用X"},
+		{"GBK mixed ASCII and double-byte", "/Encoding /GBK-EUC-H",
+			double + "1 beginbfchar <cda8> <0058> endbfchar", "a\xcd\xa8\xd3\xc3", "aX用"},
+		{"GBK trail byte is not a code", "/Encoding /GBK-EUC-H",
+			single + "1 beginbfchar <a8> <0058> endbfchar", "\xcd\xa8", "通"},
+		{"UCS2 trailing byte", "/Encoding /UniGB-UCS2-H",
+			double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x01\x6c\x5f\x00", "A江\ufffd"},
 		{"unmapped multibyte", winAnsi, double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x01\x41\x42", "A\ufffd"},
 		{"malformed Identity-H", identity, double + "endbfchar", "\x00\x24\x00\x92", "\ufffd\ufffd"},
 		{"UCS2", "/Encoding /UniGB-UCS2-H", double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x01\x6c\x5f", "A江"},
@@ -690,11 +697,25 @@ func TestCmapGlyphPositions(t *testing.T) {
 	}
 }
 
+func TestWordSpacingUsesSourceCode(t *testing.T) {
+	// A one-byte 0x20 gets word spacing even when it maps to "X". A
+	// different code mapped to a space, including 0x0020, does not.
+	const cmap = "2 begincodespacerange <20> <7f> <0000> <00ff> endcodespacerange\n" +
+		"3 beginbfchar <20> <0058> <41> <0020> <0020> <0020> endbfchar"
+	data := fontPDF("/Encoding /WinAnsiEncoding", "4 Tw 50 Tz <2041002042>", cmap)
+	text := openPDF(t, data).Page(1).Content().Text
+	if len(text) != 4 || text[0].S != "X" || text[1].X != 2 || text[2].X != 2 || text[3].X != 2 {
+		t.Errorf("Content = %+v", text)
+	}
+}
+
 func TestDamagedFontReference(t *testing.T) {
 	const cmap = "1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <41> <005a> endbfchar"
 	for _, tc := range []struct{ key, font, want string }{
 		{"ToUnicode", "/Encoding /WinAnsiEncoding /ToUnicode 6 0 R", "A"},
 		{"Encoding", "/Encoding 6 0 R /ToUnicode 5 0 R", "Z"},
+		{"unused widths", "/Encoding /WinAnsiEncoding /FirstChar 66 /LastChar 67 /Widths 6 0 R", "A"},
+		{"unneeded descriptor", "/FontDescriptor 6 0 R /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /Alpha] >>", "Α"},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			data := fontTestPDF(
@@ -744,5 +765,47 @@ func BenchmarkCmapDecode(b *testing.B) {
 				enc.Decode(raw)
 			}
 		})
+	}
+}
+
+// Model a subset font with an indirect widths array and a partial CMap.
+func styledFontPDF() []byte {
+	return fontTestPDF(
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+		"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Test /Encoding /WinAnsiEncoding /ToUnicode 6 0 R /FirstChar 0 /LastChar 255 /Widths 7 0 R >>",
+		fontTestStream("BT /F1 12 Tf ("+strings.Repeat("Find the text. ", 64)+") Tj ET"),
+		fontTestStream("1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <46> <0066> endbfchar"),
+		"["+strings.Repeat("500 ", 256)+"]",
+	)
+}
+
+func TestStyledIndirectWidths(t *testing.T) {
+	r := openPDF(t, styledFontPDF())
+	text := r.Page(1).Content().Text
+	if len(text) != 960 || text[0].S != "f" || text[0].W != 6 || text[959].X != 959*6 {
+		t.Fatalf("wrong glyph count or position for indirect widths (%d glyphs)", len(text))
+	}
+	lines, err := r.GetStyledTexts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 1 || lines[0].Font != "Test" || lines[0].S != strings.Repeat("find the text. ", 64) {
+		t.Errorf("GetStyledTexts() = %+v", lines)
+	}
+}
+
+func BenchmarkStyledText(b *testing.B) {
+	data := styledFontPDF()
+	r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := r.GetStyledTexts(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

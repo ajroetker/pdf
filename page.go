@@ -132,23 +132,25 @@ func (r *Reader) GetStyledTexts() (sentences []Text, err error) {
 		if p.V.IsNull() || p.V.Key("Contents").Kind() == Null {
 			continue
 		}
-		var lastTextStyle Text
 		texts := p.Content().Text
-		for _, text := range texts {
-			if lastTextStyle == (Text{}) {
-				lastTextStyle = text
-				continue
+		for len(texts) > 0 {
+			sentence := texts[0]
+			n, size := 1, len(sentence.S)
+			for n < len(texts) && IsSameSentence(sentence, texts[n]) {
+				size += len(texts[n].S)
+				n++
 			}
-
-			if IsSameSentence(lastTextStyle, text) {
-				lastTextStyle.S = lastTextStyle.S + text.S
-			} else {
-				sentences = append(sentences, lastTextStyle)
-				lastTextStyle = text
+			if n > 1 {
+				// Copy each glyph once, even on long lines.
+				var line strings.Builder
+				line.Grow(size)
+				for _, glyph := range texts[:n] {
+					line.WriteString(glyph.S)
+				}
+				sentence.S = line.String()
 			}
-		}
-		if len(lastTextStyle.S) > 0 {
-			sentences = append(sentences, lastTextStyle)
+			sentences = append(sentences, sentence)
+			texts = texts[n:]
 		}
 	}
 
@@ -247,12 +249,30 @@ func (f Font) Widths() []float64 {
 
 // Width returns the width of the given code point.
 func (f Font) Width(code int) float64 {
-	first := f.FirstChar()
-	last := f.LastChar()
-	if code < first || last < code {
+	table := f.widthTable()
+	return table.width(code)
+}
+
+// Resolve an indirect /Widths array only on the first in-range glyph.
+// Each page's content extractor owns its own cache.
+type widthTable struct {
+	first, last  int
+	font, values Value
+}
+
+func (f Font) widthTable() widthTable {
+	return widthTable{first: f.FirstChar(), last: f.LastChar(), font: f.V}
+}
+
+func (w *widthTable) width(code int) float64 {
+	if code < w.first || code > w.last {
 		return 0
 	}
-	return f.V.Key("Widths").Index(code - first).Float64()
+	if !w.font.IsNull() {
+		w.values = w.font.Key("Widths")
+		w.font = Value{}
+	}
+	return w.values.Index(code - w.first).Float64()
 }
 
 // Encoder returns the encoding between font code point sequences and UTF-8.
@@ -321,7 +341,7 @@ func (f Font) encoding() TextEncoding {
 			return &nopEncoder{}
 		}
 	case Dict:
-		return newDictEncoder(enc, f.V.Key("Subtype").Name() == "Type3" || f.isSymbolic())
+		return newDictEncoder(enc, f)
 	case Null:
 		return &byteEncoder{&pdfDocEncoding}
 	default:
@@ -359,7 +379,7 @@ func (f Font) isSymbolic() bool {
 // newDictEncoder overlays Differences on the base table once per font.
 // For Type3 and symbolic fonts we cannot infer the built-in encoding,
 // so preserve the byte values unless the font provides an explicit base.
-func newDictEncoder(enc Value, preserveBytes bool) *byteEncoder {
+func newDictEncoder(enc Value, font Font) *byteEncoder {
 	baseEnc := enc.Key("BaseEncoding")
 	var baseTable *[256]rune
 	switch baseEnc.Name() {
@@ -381,7 +401,9 @@ func newDictEncoder(enc Value, preserveBytes bool) *byteEncoder {
 		}
 		baseTable = &standardEncoding
 	default:
-		if preserveBytes {
+		// Only an implicit base needs the font descriptor. Its absence or
+		// a broken reference must not invalidate an explicit base.
+		if font.V.Key("Subtype").Name() == "Type3" || font.isSymbolic() {
 			baseTable = &identityEncoding
 		} else {
 			baseTable = &standardEncoding
@@ -442,8 +464,12 @@ func (*identityHEncoder) Decode(raw string) string {
 
 type ucs2Encoder struct{}
 
-func (e *ucs2Encoder) Decode(raw string) (text string) {
-	return utf16Decode(raw)
+func (e *ucs2Encoder) Decode(raw string) string {
+	text := utf16Decode(raw)
+	if len(raw)%2 != 0 {
+		return text + string(noRune)
+	}
+	return text
 }
 
 func newGBKEncoder() TextEncoding {
@@ -604,8 +630,8 @@ func (m *cmap) findRange(code string) *bfrange {
 	return nil
 }
 
-// Outside the ToUnicode codespace, advance by a whole character in the
-// underlying encoding so a trail byte cannot be mistaken for a new code.
+// When ToUnicode has no mapping, use the underlying encoding's character
+// boundaries. A partial codespace can be wider or narrower than the code.
 func fallbackLen(encoding TextEncoding, raw string) int {
 	switch enc := encoding.(type) {
 	case *identityHEncoder, *ucs2Encoder:
@@ -628,7 +654,7 @@ func (m *cmap) Decode(raw string) string {
 
 // A glyph can map to several Unicode characters or to none. Content needs
 // its original code for the width and advances the cursor once either way.
-type glyphFunc func(code int, text string)
+type glyphFunc func(code, text string)
 
 // showGlyphs handles encodings without a ToUnicode map, including runs
 // that a partial CMap delegates to the underlying encoding.
@@ -644,7 +670,7 @@ func showGlyphs(enc TextEncoding, raw string, show glyphFunc) {
 			_, n = utf8.DecodeRuneInString(raw)
 		}
 		n = min(n, len(raw))
-		show(int(beUint(raw[:n])), string(ch))
+		show(raw[:n], string(ch))
 		raw = raw[n:]
 	}
 }
@@ -678,9 +704,7 @@ func (m *cmap) decode(out *strings.Builder, raw string, show glyphFunc) {
 		}
 
 		if !mapped && r == nil {
-			if n == 0 {
-				n = fallbackLen(m.fallback, raw[i:])
-			}
+			n = max(1, n)
 			switch enc := m.fallback.(type) {
 			case *byteEncoder:
 				if n == 1 {
@@ -689,10 +713,13 @@ func (m *cmap) decode(out *strings.Builder, raw string, show glyphFunc) {
 					// A single-byte table cannot resolve a multibyte code.
 					out.WriteRune(noRune)
 				}
-			case nil, *nopEncoder, *identityHEncoder:
+			case *identityHEncoder:
+				n = fallbackLen(enc, raw[i:])
+				out.WriteRune(noRune)
+			case nil, *nopEncoder:
 				out.WriteRune(noRune)
 			default:
-				i += n
+				i += fallbackLen(enc, raw[i:])
 				continue
 			}
 		} else {
@@ -706,7 +733,7 @@ func (m *cmap) decode(out *strings.Builder, raw string, show glyphFunc) {
 			}
 		}
 		if show != nil {
-			show(int(beUint(raw[i:i+n])), out.String()[before:])
+			show(raw[i:i+n], out.String()[before:])
 		}
 		i += n
 		start = i
@@ -896,12 +923,26 @@ type Content struct {
 	Rect []Rect
 }
 
+type contentFont struct {
+	enc    TextEncoding
+	name   string
+	widths widthTable
+}
+
+func (f Font) contentFont() *contentFont {
+	name := f.BaseFont()
+	if i := strings.IndexByte(name, '+'); i >= 0 {
+		name = name[i+1:]
+	}
+	return &contentFont{enc: f.Encoder(), name: name, widths: f.widthTable()}
+}
+
 type gstate struct {
 	Tc    float64
 	Tw    float64
 	Th    float64
 	Tl    float64
-	Tf    Font
+	Tf    *contentFont
 	Tfs   float64
 	Tmode int
 	Trise float64
@@ -1218,29 +1259,31 @@ func (p Page) Content() Content {
 		return Content{}
 	}
 	strm := p.V.Key("Contents")
-	fonts := make(map[string]Font)
+	fonts := make(map[string]*contentFont)
 
 	var g = gstate{
-		Tf:  Font{enc: &nopEncoder{}},
+		Tf:  &contentFont{enc: &nopEncoder{}},
 		Th:  1,
 		CTM: ident,
 	}
 
 	var text []Text
 	placeText := func(decoded string, width float64) {
-		f := g.Tf.BaseFont()
-		if i := strings.Index(f, "+"); i >= 0 {
-			f = f[i+1:]
-		}
 		Trm := matrix{{g.Tfs * g.Th, 0, 0}, {0, g.Tfs, 0}, {0, g.Trise, 1}}.mul(g.Tm).mul(g.CTM)
-		text = append(text, Text{f, Trm[0][0], Trm[2][0], Trm[2][1], width / 1000 * Trm[0][0], decoded})
+		text = append(text, Text{g.Tf.name, Trm[0][0], Trm[2][0], Trm[2][1], width / 1000 * Trm[0][0], decoded})
 	}
-	showGlyph := func(code int, decoded string) {
-		width := g.Tf.Width(code)
+	showGlyph := func(code, decoded string) {
+		width := g.Tf.widths.width(int(beUint(code)))
 		if decoded != "" {
 			placeText(decoded, width)
 		}
-		tx := (width/1000*g.Tfs + g.Tc) * g.Th
+		tx := width/1000*g.Tfs + g.Tc
+		// Word spacing applies to the single-byte source code 0x20,
+		// independent of its Unicode mapping.
+		if code == " " {
+			tx += g.Tw
+		}
+		tx *= g.Th
 		g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
 	}
 
@@ -1352,8 +1395,7 @@ func (p Page) Content() Content {
 			name := args[0].Name()
 			font, ok := fonts[name]
 			if !ok {
-				font = p.Font(name)
-				font.Encoder()
+				font = p.Font(name).contentFont()
 				fonts[name] = font
 			}
 			g.Tf = font

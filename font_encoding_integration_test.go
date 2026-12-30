@@ -29,10 +29,20 @@ func TestFontEncodingRegressionPDF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{
+	styled, err := r.GetStyledTexts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(styled) != 2 {
+		t.Fatalf("got %d styled lines, want 2", len(styled))
+	}
+	for i, want := range []string{
 		"Case 1:15-cv-07433-LAP",
 		"Defendants’ reply – filed 03/21/16",
 	} {
+		if styled[i].S != want {
+			t.Errorf("styled line %d = %q, want %q", i, styled[i].S, want)
+		}
 		if !strings.Contains(text, want) {
 			t.Errorf("text %q does not contain %q", text, want)
 		}
