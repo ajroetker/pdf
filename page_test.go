@@ -36,6 +36,17 @@ func TestUcs2Encoder(t *testing.T) {
 	}
 }
 
+func TestGBKEncoder(t *testing.T) {
+	e := newGBKEncoder()
+	raw := []byte{0xcd, 0xa8, 0xd3, 0xc3} // cda8d3c3
+	text := e.Decode(string(raw))
+
+	const want = "通用"
+	if text != want {
+		t.Errorf("got %q, want %q", text, want)
+	}
+}
+
 func TestNopEncoder(t *testing.T) {
 	e := &nopEncoder{}
 	if got := e.Decode("abc"); got != "abc" {
@@ -196,7 +207,8 @@ func TestFontEncoderCaches(t *testing.T) {
 }
 
 func TestBuildOutline(t *testing.T) {
-	entry := testValue(dict{
+	r := &Reader{}
+	r.trailer = dict{name("Root"): dict{name("Outlines"): dict{
 		name("Title"): "Root",
 		name("First"): dict{
 			name("Title"): "Chapter 1",
@@ -204,9 +216,9 @@ func TestBuildOutline(t *testing.T) {
 				name("Title"): "Chapter 2",
 			},
 		},
-	})
+	}}}
 
-	got := buildOutline(entry)
+	got := r.Outline()
 	want := Outline{
 		Title: "Root",
 		Child: []Outline{
@@ -215,6 +227,6 @@ func TestBuildOutline(t *testing.T) {
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("buildOutline = %+v, want %+v", got, want)
+		t.Fatalf("Outline = %+v, want %+v", got, want)
 	}
 }
