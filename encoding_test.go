@@ -3,6 +3,7 @@ package pdf
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 )
@@ -40,7 +41,7 @@ func TestNewDictEncoderOutOfRangeCode(t *testing.T) {
 	// Codes outside 0-255 must be ignored without panicking.
 	e := newDictEncoder(testValue(dict{
 		name("BaseEncoding"): name("WinAnsiEncoding"),
-		name("Differences"):  array{int64(300), name("Alpha"), int64(-1), name("Beta"), int64(65), name("Gamma")},
+		name("Differences"):  array{int64(300), name("Alpha"), int64(-1), name("Beta"), int64(65), name("Gamma"), int64(1<<32 + 65), name("Alpha")},
 	}), false)
 	if got := e.Decode("A"); got != "Γ" {
 		t.Fatalf("Decode(A) = %q, want %q (valid entry after out-of-range ones)", got, "Γ")
@@ -236,6 +237,7 @@ func TestPartialToUnicode(t *testing.T) {
 		{"real flags", "/Subtype /TrueType /FontDescriptor << /Flags 4.0 >> /Encoding << /Differences [65 /Alpha] >>",
 			single + ligature, "A\x01\x80", "Αfi\u0080"},
 		{"MacRoman", "/Encoding /MacRomanEncoding", single + ligature, "\x80\x01", "Äfi"},
+		{"explicit StandardEncoding", "/Encoding /StandardEncoding", single + ligature, "'\x01", "’fi"},
 		{"PDFDoc default", "/Subtype /TrueType", single + ligature, "\x01\xa0", "fi€"},
 		{"explicit replacement", winAnsi, single + "2 beginbfchar <41> <fffd> <42> null endbfchar", "ABC", "\ufffd\ufffdC"},
 		{"empty and malformed mappings still win", winAnsi,
@@ -266,6 +268,13 @@ func TestPartialToUnicode(t *testing.T) {
 			}
 			if text != "\n"+tt.want {
 				t.Errorf("GetPlainText() = %q, want %q", text, "\n"+tt.want)
+			}
+			var styled strings.Builder
+			for _, item := range page.Content().Text {
+				styled.WriteString(item.S)
+			}
+			if styled.String() != tt.want {
+				t.Errorf("Content() text = %q, want %q", styled.String(), tt.want)
 			}
 		})
 	}
@@ -592,31 +601,119 @@ func simpleFontPDF(toUnicode string) []byte {
 // fontPDF builds a one-page PDF whose page shows the string operand text
 // in a single font with the given dictionary entries and /ToUnicode stream.
 func fontPDF(fontEntries, text, toUnicode string) []byte {
+	return fontTestPDF(
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>",
+		fontTestStream("BT /F1 12 Tf "+text+" Tj ET"),
+		fontTestStream(toUnicode),
+		"<< /Type /Font "+fontEntries+" /ToUnicode 5 0 R >>",
+	)
+}
+
+func fontTestStream(content string) string {
+	return fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content)
+}
+
+func fontTestPDF(objects ...string) []byte {
 	var pdf bytes.Buffer
 	pdf.WriteString("%PDF-1.4\n")
-	offsets := make([]int, 7)
-	writeObject := func(number int, body string) {
-		offsets[number] = pdf.Len()
-		fmt.Fprintf(&pdf, "%d 0 obj\n%s\nendobj\n", number, body)
+	offsets := make([]int, len(objects))
+	for i, body := range objects {
+		offsets[i] = pdf.Len()
+		fmt.Fprintf(&pdf, "%d 0 obj\n%s\nendobj\n", i+1, body)
 	}
-	writeStream := func(number int, dict, content string) {
-		writeObject(number, fmt.Sprintf("<< %s /Length %d >>\nstream\n%s\nendstream", dict, len(content), content))
-	}
-
-	writeObject(1, "<< /Type /Catalog /Pages 2 0 R >>")
-	writeObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
-	writeObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>")
-	writeStream(4, "", "BT /F1 12 Tf "+text+" Tj ET")
-	writeStream(5, "", toUnicode)
-	writeObject(6, "<< /Type /Font "+fontEntries+" /ToUnicode 5 0 R >>")
-
 	xrefOffset := pdf.Len()
-	pdf.WriteString("xref\n0 7\n0000000000 65535 f \n")
-	for number := 1; number <= 6; number++ {
-		fmt.Fprintf(&pdf, "%010d 00000 n \n", offsets[number])
+	fmt.Fprintf(&pdf, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+	for _, offset := range offsets {
+		fmt.Fprintf(&pdf, "%010d 00000 n \n", offset)
 	}
-	fmt.Fprintf(&pdf, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefOffset)
+	fmt.Fprintf(&pdf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xrefOffset)
 	return pdf.Bytes()
+}
+
+func TestFontResourceScope(t *testing.T) {
+	data := fontTestPDF(
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+		"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 7 0 R >>",
+		"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R /F2 5 0 R >> >> /Contents 7 0 R >>",
+		"<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /ToUnicode 8 0 R >>",
+		"<< /Type /Font /Subtype /Type1 /Encoding /MacRomanEncoding >>",
+		fontTestStream("BT /F1 12 Tf (A) Tj ET q BT /F2 12 Tf (A) Tj ET Q BT (A) Tj ET"),
+		fontTestStream("1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <41> <005A> endbfchar"),
+	)
+	r := openPDF(t, data)
+	rd, err := r.GetPlainText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := io.ReadAll(rd); err != nil || string(text) != "\nZ\nA\nZ\nA\nZ\nA" {
+		t.Errorf("GetPlainText() = %q, %v", text, err)
+	}
+	for i, want := range []string{"ZAZ", "AZA"} {
+		p := r.Page(i + 1)
+		var text strings.Builder
+		for _, item := range p.Content().Text {
+			text.WriteString(item.S)
+		}
+		if got := text.String(); got != want {
+			t.Errorf("page %d Content = %q, want %q", i+1, got, want)
+		}
+		rows, err := p.GetTextByRow()
+		if err != nil || len(rows) != 1 || len(rows[0].Content) != 3 || rows[0].Content[2].S != want[2:] {
+			t.Errorf("page %d row has the wrong restored font: %v, %v", i+1, rows, err)
+		}
+	}
+}
+
+func TestCmapDoubleQuoteOperator(t *testing.T) {
+	data := fontPDF("/Encoding /WinAnsiEncoding", "0 0 <016e64> \" (.)",
+		"1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <01> <00660069> endbfchar")
+	p := openPDF(t, data).Page(1)
+	if text, err := p.GetPlainText(nil); err != nil || text != "\nfind." {
+		t.Errorf("GetPlainText = %q, %v", text, err)
+	}
+	if rows, err := p.GetTextByRow(); err != nil || len(rows) != 1 || len(rows[0].Content) != 2 || rows[0].Content[0].S != "find" {
+		t.Errorf("GetTextByRow = %v, %v", rows, err)
+	}
+}
+
+func TestCmapGlyphPositions(t *testing.T) {
+	data := fontPDF("/Subtype /Type1 /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 68 /Widths [500 250 750 500]",
+		"(ABCD)", "1 begincodespacerange <00> <ff> endcodespacerange 2 beginbfchar <41> <00660069> <42> <> endbfchar")
+	// The ligature and the empty mapping both advance by one source glyph.
+	text := openPDF(t, data).Page(1).Content().Text
+	if len(text) != 3 || text[0].S != "fi" || text[0].W != 6 ||
+		text[1].S != "C" || text[1].X != 9 || text[1].W != 9 || text[2].S != "D" || text[2].X != 18 {
+		t.Fatalf("Content = %+v", text)
+	}
+}
+
+func TestDamagedFontReference(t *testing.T) {
+	const cmap = "1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <41> <005a> endbfchar"
+	for _, tc := range []struct{ key, font, want string }{
+		{"ToUnicode", "/Encoding /WinAnsiEncoding /ToUnicode 6 0 R", "A"},
+		{"Encoding", "/Encoding 6 0 R /ToUnicode 5 0 R", "Z"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			data := fontTestPDF(
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font "+tc.font+" >> >> >> /Contents 4 0 R >>",
+				fontTestStream("BT /F1 12 Tf (A) Tj ET"), fontTestStream(cmap), "<< >>",
+			)
+			// The xref still points to object 6, whose object number is wrong.
+			data = bytes.Replace(data, []byte("6 0 obj"), []byte("9 0 obj"), 1)
+			p := openPDF(t, data).Page(1)
+			if text, err := p.GetPlainText(nil); err != nil || text != "\n"+tc.want {
+				t.Fatalf("GetPlainText = %q, %v", text, err)
+			}
+			if text := p.Content().Text; len(text) != 1 || text[0].S != tc.want {
+				t.Errorf("Content = %+v", text)
+			}
+		})
+	}
 }
 
 func BenchmarkCmapDecode(b *testing.B) {

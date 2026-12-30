@@ -103,15 +103,10 @@ func (r *Reader) GetPlainText() (reader io.Reader, err error) {
 
 	pages := r.NumPage()
 	var buf bytes.Buffer
-	fonts := make(map[string]*Font)
+	shared := make(map[objptr]*Font)
 	for i := 1; i <= pages; i++ {
 		p := r.Page(i)
-		for name, f := range p.fontCache() { // cache fonts so we don't continually parse charmap
-			if _, ok := fonts[name]; !ok {
-				fonts[name] = f
-			}
-		}
-		text, err := p.GetPlainText(fonts)
+		text, err := p.GetPlainText(p.fontCache(shared))
 		if err != nil {
 			return nil, err
 		}
@@ -196,14 +191,22 @@ func (p Page) Font(name string) Font {
 	return Font{p.Resources().Key("Font").Key(name), nil}
 }
 
-// fontCache returns the page's fonts keyed by name, parsing each font only
-// once so that repeated text operations don't re-parse its charmap.
-func (p Page) fontCache() map[string]*Font {
-	fonts := make(map[string]*Font)
-	for _, name := range p.Fonts() {
-		if _, ok := fonts[name]; !ok {
-			f := p.Font(name)
-			fonts[name] = &f
+// Font names are local to the page's resources. Only an indirect font
+// object can safely share its parsed encoder across pages and aliases.
+func (p Page) fontCache(shared map[objptr]*Font) map[string]*Font {
+	resources := p.Resources().Key("Font")
+	entries, _ := resources.data.(dict)
+	fonts := make(map[string]*Font, len(entries))
+	for key, value := range entries {
+		ref, indirect := value.(objptr)
+		if indirect && shared[ref] != nil {
+			fonts[string(key)] = shared[ref]
+			continue
+		}
+		f := &Font{V: resources.Key(string(key))}
+		fonts[string(key)] = f
+		if indirect && shared != nil {
+			shared[ref] = f
 		}
 	}
 	return fonts
@@ -265,19 +268,30 @@ func (f *Font) Encoder() TextEncoding {
 }
 
 func (f Font) getEncoder() TextEncoding {
-	// ToUnicode takes precedence for each code it maps. Some fonts supply
-	// just the ligatures, so keep the font's normal decoder for the gaps.
-	fallback := f.encoding()
-	if toUnicode := f.V.Key("ToUnicode"); toUnicode.Kind() == Stream {
-		if m := readCmap(toUnicode); m != nil {
-			m.fallback = fallback
-			return m
+	if m := f.unicodeMap(); m != nil {
+		return m
+	}
+	return f.encoding()
+}
+
+// A bad indirect reference can panic in Key before readCmap can handle it.
+// Keep whichever mapping we could read: a broken ToUnicode reference leaves
+// m nil, while a broken Encoding leaves the valid CMap intact.
+func (f Font) unicodeMap() (m *cmap) {
+	defer func() {
+		if err := recover(); err != nil && DebugOn {
+			println("font mapping:", fmt.Sprint(err))
 		}
-		if DebugOn {
-			println("ToUnicode stream failed to parse, falling back to Encoding")
+	}()
+	if toUnicode := f.V.Key("ToUnicode"); toUnicode.Kind() == Stream {
+		m = readCmap(toUnicode)
+		if m != nil {
+			// Some fonts supply just the ligatures. Cache the normal
+			// decoder alongside the CMap for codes it leaves unmapped.
+			m.fallback = f.encoding()
 		}
 	}
-	return fallback
+	return m
 }
 
 func (f Font) encoding() TextEncoding {
@@ -289,6 +303,8 @@ func (f Font) encoding() TextEncoding {
 			return &byteEncoder{&winAnsiEncoding}
 		case "MacRomanEncoding":
 			return &byteEncoder{&macRomanEncoding}
+		case "StandardEncoding":
+			return &byteEncoder{&standardEncoding}
 		case "Identity-H":
 			return &identityHEncoder{}
 		case "UniGB-UCS2-H":
@@ -377,11 +393,11 @@ func newDictEncoder(enc Value, preserveBytes bool) *byteEncoder {
 		return &byteEncoder{baseTable}
 	}
 	table := *baseTable
-	code := -1
+	code := int64(-1)
 	for j := 0; j < diff.Len(); j++ {
 		x := diff.Index(j)
 		if x.Kind() == Integer {
-			code = int(x.Int64())
+			code = x.Int64()
 			continue
 		}
 		if x.Kind() == Name {
@@ -590,8 +606,8 @@ func (m *cmap) findRange(code string) *bfrange {
 
 // Outside the ToUnicode codespace, advance by a whole character in the
 // underlying encoding so a trail byte cannot be mistaken for a new code.
-func (m *cmap) fallbackLen(raw string) int {
-	switch enc := m.fallback.(type) {
+func fallbackLen(encoding TextEncoding, raw string) int {
+	switch enc := encoding.(type) {
 	case *identityHEncoder, *ucs2Encoder:
 		return min(2, len(raw))
 	case *xTextEncoder:
@@ -606,11 +622,49 @@ func (m *cmap) fallbackLen(raw string) int {
 
 func (m *cmap) Decode(raw string) string {
 	var out strings.Builder
+	m.decode(&out, raw, nil)
+	return out.String()
+}
+
+// A glyph can map to several Unicode characters or to none. Content needs
+// its original code for the width and advances the cursor once either way.
+type glyphFunc func(code int, text string)
+
+// showGlyphs handles encodings without a ToUnicode map, including runs
+// that a partial CMap delegates to the underlying encoding.
+func showGlyphs(enc TextEncoding, raw string, show glyphFunc) {
+	for _, ch := range enc.Decode(raw) {
+		n := fallbackLen(enc, raw)
+		switch enc.(type) {
+		case *ucs2Encoder:
+			if ch > 0xffff {
+				n = 4
+			}
+		case *nopEncoder:
+			_, n = utf8.DecodeRuneInString(raw)
+		}
+		n = min(n, len(raw))
+		show(int(beUint(raw[:n])), string(ch))
+		raw = raw[n:]
+	}
+}
+
+// decode writes the decoded text to out, or emits source glyphs when
+// show is supplied. In the latter case out buffers the glyph strings.
+func (m *cmap) decode(out *strings.Builder, raw string, show glyphFunc) {
 	out.Grow(len(raw))
-	// Decode contiguous gaps together. In particular, a GBK or UTF-16
-	// sequence may span multiple bytes outside a partial codespace.
+	// Decode contiguous gaps together so multibyte decoders can consume
+	// whole sequences without constructing a decoder per character.
+	gap := func(s string) {
+		if show != nil {
+			showGlyphs(m.fallback, s, show)
+		} else {
+			out.WriteString(m.fallback.Decode(s))
+		}
+	}
 	start := 0
 	for i := 0; i < len(raw); {
+		before := out.Len()
 		n := m.codeLen(raw[i:])
 		var dst string
 		var mapped bool
@@ -625,7 +679,7 @@ func (m *cmap) Decode(raw string) string {
 
 		if !mapped && r == nil {
 			if n == 0 {
-				n = m.fallbackLen(raw[i:])
+				n = fallbackLen(m.fallback, raw[i:])
 			}
 			switch enc := m.fallback.(type) {
 			case *byteEncoder:
@@ -643,21 +697,23 @@ func (m *cmap) Decode(raw string) string {
 			}
 		} else {
 			if start < i {
-				out.WriteString(m.fallback.Decode(raw[start:i]))
+				gap(raw[start:i])
 			}
 			if r != nil {
-				r.writeTo(&out, raw[i:i+n])
+				r.writeTo(out, raw[i:i+n])
 			} else {
 				out.WriteString(dst)
 			}
+		}
+		if show != nil {
+			show(int(beUint(raw[i:i+n])), out.String()[before:])
 		}
 		i += n
 		start = i
 	}
 	if start < len(raw) {
-		out.WriteString(m.fallback.Decode(raw[start:]))
+		gap(raw[start:])
 	}
-	return out.String()
 }
 
 func readCmap(toUnicode Value) (cm *cmap) {
@@ -888,6 +944,34 @@ func decodeText(enc TextEncoding, raw string) string {
 	return string([]rune(text))
 }
 
+// The selected font is part of the graphics state saved by q and restored
+// by Q. The plain-text and row/column extractors only need its decoder.
+type textFontState struct {
+	enc   TextEncoding
+	saved []TextEncoding
+}
+
+func (s *textFontState) apply(op string, args []Value, fonts map[string]*Font) {
+	switch op {
+	case "q":
+		s.saved = append(s.saved, s.enc)
+	case "Q":
+		if n := len(s.saved); n > 0 {
+			s.enc = s.saved[n-1]
+			s.saved = s.saved[:n-1]
+		}
+	case "Tf":
+		if len(args) != 2 {
+			panic("bad Tf")
+		}
+		if font := fonts[args[0].Name()]; font != nil {
+			s.enc = font.Encoder()
+		} else {
+			s.enc = &nopEncoder{}
+		}
+	}
+}
+
 // GetPlainText returns the page's all text without format.
 // fonts can be passed in (to improve parsing performance) or left nil
 func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
@@ -898,15 +982,15 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 		return "", nil
 	}
 	strm := p.V.Key("Contents")
-	var enc TextEncoding = &nopEncoder{}
+	state := textFontState{enc: &nopEncoder{}}
 
 	if fonts == nil {
-		fonts = p.fontCache()
+		fonts = p.fontCache(nil)
 	}
 
 	var textBuilder strings.Builder
 	showEncodedText := func(s string) {
-		textBuilder.WriteString(decodeText(enc, s))
+		textBuilder.WriteString(decodeText(state.enc, s))
 	}
 
 	Interpret(strm, func(stk *Stack, op string) {
@@ -919,19 +1003,13 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 			return
 		case "BT", "T*": // a layout break is not an encoded glyph
 			textBuilder.WriteByte('\n')
-		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
-			if font, ok := fonts[args[0].Name()]; ok {
-				enc = font.Encoder()
-			} else {
-				enc = &nopEncoder{}
-			}
+		case "Tf", "q", "Q":
+			state.apply(op, args, fonts)
 		case "\"": // set spacing, move to next line, and show text
 			if len(args) != 3 {
 				panic("bad \" operator")
 			}
+			args = args[2:]
 			fallthrough
 		case "'": // move to next line and show text
 			if len(args) != 1 {
@@ -1072,9 +1150,9 @@ func (p Page) walkTextBlocks(walker func(enc TextEncoding, x, y float64, s strin
 
 	strm := p.V.Key("Contents")
 
-	fonts := p.fontCache()
+	fonts := p.fontCache(nil)
 
-	var enc TextEncoding = &nopEncoder{}
+	state := textFontState{enc: &nopEncoder{}}
 	var currentX, currentY float64
 	Interpret(strm, func(stk *Stack, op string) {
 		args := popArgs(stk)
@@ -1087,20 +1165,13 @@ func (p Page) walkTextBlocks(walker func(enc TextEncoding, x, y float64, s strin
 		default:
 			return
 		case "T*": // move to start of next line
-		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
-
-			if font, ok := fonts[args[0].Name()]; ok {
-				enc = font.Encoder()
-			} else {
-				enc = &nopEncoder{}
-			}
+		case "Tf", "q", "Q":
+			state.apply(op, args, fonts)
 		case "\"": // set spacing, move to next line, and show text
 			if len(args) != 3 {
 				panic("bad \" operator")
 			}
+			args = args[2:]
 			fallthrough
 		case "'": // move to next line and show text
 			if len(args) != 1 {
@@ -1112,17 +1183,17 @@ func (p Page) walkTextBlocks(walker func(enc TextEncoding, x, y float64, s strin
 				panic("bad Tj operator")
 			}
 
-			walker(enc, currentX, currentY, args[0].RawString())
+			walker(state.enc, currentX, currentY, args[0].RawString())
 		case "TJ": // show text, allowing individual glyph positioning
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
 				x := v.Index(i)
 				if x.Kind() == String {
-					walker(enc, currentX, currentY, x.RawString())
+					walker(state.enc, currentX, currentY, x.RawString())
 				}
 			}
 		case "Td":
-			walker(enc, currentX, currentY, "")
+			walker(state.enc, currentX, currentY, "")
 		case "Tm":
 			// Only a lower bound, so that a stream leaving extra operands on
 			// the stack keeps behaving as before instead of becoming an error.
@@ -1147,39 +1218,39 @@ func (p Page) Content() Content {
 		return Content{}
 	}
 	strm := p.V.Key("Contents")
-	var enc TextEncoding = &nopEncoder{}
+	fonts := make(map[string]Font)
 
 	var g = gstate{
+		Tf:  Font{enc: &nopEncoder{}},
 		Th:  1,
 		CTM: ident,
 	}
 
 	var text []Text
-	showText := func(s, decoded string) {
-		n := 0
-		for _, ch := range decoded {
-			var w0 float64
-			if n < len(s) {
-				w0 = g.Tf.Width(int(s[n]))
-			}
-			n++
-
-			f := g.Tf.BaseFont()
-			if i := strings.Index(f, "+"); i >= 0 {
-				f = f[i+1:]
-			}
-
-			Trm := matrix{{g.Tfs * g.Th, 0, 0}, {0, g.Tfs, 0}, {0, g.Trise, 1}}.mul(g.Tm).mul(g.CTM)
-			text = append(text, Text{f, Trm[0][0], Trm[2][0], Trm[2][1], w0 / 1000 * Trm[0][0], string(ch)})
-
-			tx := w0/1000*g.Tfs + g.Tc
-			tx *= g.Th
-			g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
+	placeText := func(decoded string, width float64) {
+		f := g.Tf.BaseFont()
+		if i := strings.Index(f, "+"); i >= 0 {
+			f = f[i+1:]
 		}
+		Trm := matrix{{g.Tfs * g.Th, 0, 0}, {0, g.Tfs, 0}, {0, g.Trise, 1}}.mul(g.Tm).mul(g.CTM)
+		text = append(text, Text{f, Trm[0][0], Trm[2][0], Trm[2][1], width / 1000 * Trm[0][0], decoded})
+	}
+	showGlyph := func(code int, decoded string) {
+		width := g.Tf.Width(code)
+		if decoded != "" {
+			placeText(decoded, width)
+		}
+		tx := (width/1000*g.Tfs + g.Tc) * g.Th
+		g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
 	}
 
 	showEncodedText := func(s string) {
-		showText(s, enc.Decode(s))
+		if m, ok := g.Tf.enc.(*cmap); ok {
+			var buf strings.Builder
+			m.decode(&buf, s, showGlyph)
+		} else {
+			showGlyphs(g.Tf.enc, s, showGlyph)
+		}
 	}
 
 	var rect []Rect
@@ -1276,17 +1347,16 @@ func (p Page) Content() Content {
 
 		case "Tf": // set text font and size
 			if len(args) != 2 {
-				panic("bad TL")
+				panic("bad Tf")
 			}
-			f := args[0].Name()
-			g.Tf = p.Font(f)
-			enc = g.Tf.Encoder()
-			if enc == nil {
-				if DebugOn {
-					println("no cmap for", f)
-				}
-				enc = &nopEncoder{}
+			name := args[0].Name()
+			font, ok := fonts[name]
+			if !ok {
+				font = p.Font(name)
+				font.Encoder()
+				fonts[name] = font
 			}
+			g.Tf = font
 			g.Tfs = args[1].Float64()
 
 		case "\"": // set spacing, move to next line, and show text
@@ -1322,7 +1392,7 @@ func (p Page) Content() Content {
 					g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
 				}
 			}
-			showText("", "\n")
+			placeText("\n", 0)
 
 		case "TL": // set text leading
 			if len(args) != 1 {
