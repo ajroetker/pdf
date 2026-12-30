@@ -134,6 +134,9 @@ func TestFontIsSymbolic(t *testing.T) {
 		want bool
 	}{
 		{"symbolic flag", dict{name("FontDescriptor"): dict{name("Flags"): int64(4)}}, true},
+		{"real symbolic flag", dict{name("FontDescriptor"): dict{name("Flags"): 4.0}}, true},
+		{"real flags override name", dict{name("BaseFont"): name("Symbol"), name("FontDescriptor"): dict{name("Flags"): 32.0}}, false},
+		{"fractional flags", dict{name("FontDescriptor"): dict{name("Flags"): 4.5}}, false},
 		{"nonsymbolic flag", dict{name("FontDescriptor"): dict{name("Flags"): int64(32)}}, false},
 		{"both flags", dict{name("FontDescriptor"): dict{name("Flags"): int64(36)}}, false},
 		{"no flags", dict{name("FontDescriptor"): dict{name("Flags"): int64(0)}}, false},
@@ -160,31 +163,36 @@ func TestEncoderFallbacksWithoutToUnicode(t *testing.T) {
 		want string
 	}{
 		{
-			// No byte-to-rune table applies to 2-byte CIDs, so the raw
-			// bytes pass through rather than being decoded one byte at a
-			// time as PDFDocEncoding.
-			name: "Type0 Identity-H",
+			name: "Type0 Identity-H with a trailing half CID",
 			font: dict{
 				name("Subtype"):  name("Type0"),
-				name("BaseFont"): name("ABCDEF+ArialMT"),
 				name("Encoding"): name("Identity-H"),
 			},
-			raw:  "\x00\x24\x00\x92",
-			want: "\x00\x24\x00\x92",
+			raw:  "\x00\x24\x00\x83\xff",
+			want: "\ufffd\ufffd\ufffd",
 		},
 		{
-			// Type3 fonts have no FontDescriptor flags to consult, so they
-			// are nonsymbolic: Differences codes decode by glyph name and
-			// the rest use StandardEncoding.
 			name: "Type3 Differences only",
 			font: dict{
 				name("Subtype"): name("Type3"),
 				name("Encoding"): dict{
-					name("Differences"): array{int64(1), name("zero"), name("one")},
+					name("Differences"): array{int64(1), name("zero"), name("one"), int64(128), name("custom")},
 				},
 			},
-			raw:  "\x01\x02'",
-			want: "01’",
+			raw:  "\x01\x02'\x60\x80\x92",
+			want: "01'\x60\u0080\u0092",
+		},
+		{
+			name: "Type3 explicit base",
+			font: dict{
+				name("Subtype"): name("Type3"),
+				name("Encoding"): dict{
+					name("BaseEncoding"): name("WinAnsiEncoding"),
+					name("Differences"):  array{int64(65), name("Alpha")},
+				},
+			},
+			raw:  "A\x80",
+			want: "Α€",
 		},
 		{
 			// A TrueType font with no Encoding entry uses its built-in
@@ -208,38 +216,130 @@ func TestEncoderFallbacksWithoutToUnicode(t *testing.T) {
 	}
 }
 
-// TestIdentityHMalformedToUnicodePassesThrough verifies that a Type0
-// Identity-H font whose ToUnicode CMap is malformed (endbfchar without
-// beginbfchar) falls back to passing the raw 2-byte codes through, rather
-// than failing the page or decoding each byte as PDFDocEncoding (which
-// would turn 0x92 into U+2122).
-func TestIdentityHMalformedToUnicodePassesThrough(t *testing.T) {
-	toUnicode := "begincmap\n" +
-		"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n" +
-		"endbfchar\n" +
-		"endcmap"
-
-	pdfData := fontPDF("/Subtype /Type0 /BaseFont /ABCDEF+ArialMT /Encoding /Identity-H", "<00240092>", toUnicode)
-	reader, err := NewReader(bytes.NewReader(pdfData), int64(len(pdfData)))
-	if err != nil {
-		t.Fatal(err)
+func TestPartialToUnicode(t *testing.T) {
+	const (
+		winAnsi  = "/Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding"
+		identity = "/Subtype /Type0 /Encoding /Identity-H"
+		single   = "1 begincodespacerange <00> <FF> endcodespacerange\n"
+		double   = "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+		ligature = "1 beginbfchar <01> <00660069> endbfchar"
+	)
+	for _, tt := range []struct {
+		name, font, cmap, raw, want string
+	}{
+		{"ligature", winAnsi, single + ligature, "\x01nd", "find"},
+		{"narrow codespace", winAnsi, "1 begincodespacerange <01> <01> endcodespacerange\n" + ligature, "a\x01nd\x80", "afind€"},
+		{"dictionary", "/Subtype /Type1 /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /Alpha /Beta] >>",
+			single + "1 beginbfrange <42> <43> <0058> endbfrange", "ABC\x92", "ΑXY’"},
+		{"Type3", "/Subtype /Type3 /Encoding << /Differences [65 /custom /Beta] >>",
+			single + "1 beginbfchar <41> <D55C> endbfchar", "AB'", "한Β'"},
+		{"real flags", "/Subtype /TrueType /FontDescriptor << /Flags 4.0 >> /Encoding << /Differences [65 /Alpha] >>",
+			single + ligature, "A\x01\x80", "Αfi\u0080"},
+		{"MacRoman", "/Encoding /MacRomanEncoding", single + ligature, "\x80\x01", "Äfi"},
+		{"PDFDoc default", "/Subtype /TrueType", single + ligature, "\x01\xa0", "fi€"},
+		{"explicit replacement", winAnsi, single + "2 beginbfchar <41> <fffd> <42> null endbfchar", "ABC", "\ufffd\ufffdC"},
+		{"empty and malformed mappings still win", winAnsi,
+			single + "2 beginbfchar <41> <> <42> <004100> endbfchar\n2 beginbfrange <43> <44> <004100> <45> <46> [<005A00>] endbfrange",
+			"ABCDEFG", "\ufffd\ufffd\ufffd\ufffd\ufffdG"},
+		{"Identity-H", identity, double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x83\x00\x01\x00\x24\x00", "\ufffdA\ufffd\ufffd"},
+		{"Identity-H narrow codespace", identity, "1 begincodespacerange <0001> <0001> endcodespacerange\n1 beginbfchar <0001> <0041> endbfchar",
+			"\x00\x00\x01\x20\x00\x01", "\ufffd\ufffdA"},
+		{"UCS2 narrow codespace", "/Encoding /UniGB-UCS2-H", "1 begincodespacerange <4100> <4100> endcodespacerange\n1 beginbfchar <4100> <0058> endbfchar",
+			"\x00A\x00BA\x00", "ABX"},
+		{"GBK narrow codespace", "/Encoding /GBK-EUC-V", "1 begincodespacerange <a8d3> <a8d3> endcodespacerange\n1 beginbfchar <a8d3> <0058> endbfchar",
+			"\xcd\xa8\xd3\xc3\xa8\xd3", "通用X"},
+		{"unmapped multibyte", winAnsi, double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x01\x41\x42", "A\ufffd"},
+		{"malformed Identity-H", identity, double + "endbfchar", "\x00\x24\x00\x92", "\ufffd\ufffd"},
+		{"UCS2", "/Encoding /UniGB-UCS2-H", double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x01\x6c\x5f", "A江"},
+		{"GBK", "/Encoding /GBK-EUC-H", double + "1 beginbfchar <0001> <0041> endbfchar", "\x00\x01\xcd\xa8\xd3\xc3", "A通用"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := fontPDF(tt.font, fmt.Sprintf("<%X>", tt.raw), "begincmap\n"+tt.cmap+"\nendcmap")
+			page := openPDF(t, data).Page(1)
+			font := page.Font("F1")
+			if got := font.Encoder().Decode(tt.raw); got != tt.want {
+				t.Errorf("Decode(%x) = %q, want %q", tt.raw, got, tt.want)
+			}
+			text, err := page.GetPlainText(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if text != "\n"+tt.want {
+				t.Errorf("GetPlainText() = %q, want %q", text, "\n"+tt.want)
+			}
+		})
 	}
-	page := reader.Page(1)
+}
 
-	font := page.Font("F1")
-	if got, want := font.Encoder().Decode("\x00\x24\x00\x92"), "\x00\x24\x00\x92"; got != want {
-		t.Fatalf("Decode = %q, want %q (raw bytes)", got, want)
+func TestCmapRanges(t *testing.T) {
+	const single = "1 begincodespacerange <00> <ff> endcodespacerange\n"
+	for _, tc := range []struct{ name, cmap, raw, want string }{
+		{"mixed widths and gaps", "2 begincodespacerange <00> <7f> <8000> <ffff> endcodespacerange\n" +
+			"3 beginbfrange <8000> <8001> [<0041> <0042>] <30> <31> <0058> <40> <41> <005a> endbfrange\n" +
+			"1 beginbfchar <40> <00660069> endbfchar", "01@\x80\x00\x80\x01\x80\x02!", "XYfiAB\ufffd\ufffd"},
+		{"overlap keeps first match", single + "2 beginbfrange <41> <45> <0061> <42> <43> <0058> endbfrange", "ABCDE", "aXYde"},
+		{"array offset exceeds one byte", "1 begincodespacerange <0000> <ffff> endcodespacerange\n" +
+			"1 beginbfrange <0100> <0200> [<0041>] endbfrange", "\x01\x00\x02\x00", "A\ufffd"},
+		{"four byte range", "1 begincodespacerange <00000000> <ffffffff> endcodespacerange\n" +
+			"1 beginbfrange <00000000> <ffffffff> <0041> endbfrange", "\xff\xff\xff\xff", "@"},
+		{"surrogate pair", single + "1 beginbfrange <41> <42> <d83dde00> endbfrange", "AB", "😀😁"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := readCmap(rawStream(tc.cmap))
+			if m == nil {
+				t.Fatal("failed to parse CMap")
+			}
+			if got := m.Decode(tc.raw); got != tc.want {
+				t.Errorf("Decode(%x) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
+}
 
-	// GetPlainText re-encodes decoded text as UTF-8, so the passed-through
-	// 0x92 byte (not valid UTF-8 on its own) comes out as U+FFFD; the point
-	// is that the page still extracts instead of returning an error.
-	text, err := page.GetPlainText(nil)
-	if err != nil {
-		t.Fatalf("GetPlainText returned an error (want raw passthrough): %v", err)
+func TestIdentityHLineBreaks(t *testing.T) {
+	// Line breaks synthesized by the extractor are already Unicode.
+	data := fontPDF("/Subtype /Type0 /Encoding /Identity-H", "[<0083>] TJ T* <0084>", "")
+	page := openPDF(t, data).Page(1)
+	if text, err := page.GetPlainText(nil); err != nil || text != "\n\ufffd\n\ufffd" {
+		t.Errorf("GetPlainText() = %q, %v", text, err)
 	}
-	if got, want := strings.TrimSpace(text), "\x00$\x00\ufffd"; got != want {
-		t.Fatalf("text = %q, want %q", got, want)
+	var text strings.Builder
+	for _, item := range page.Content().Text {
+		text.WriteString(item.S)
+	}
+	if got := text.String(); got != "\ufffd\n\ufffd" {
+		t.Errorf("Content text = %q", got)
+	}
+}
+
+func TestCmapSectionCounts(t *testing.T) {
+	const space = "1 begincodespacerange <00> <ff> endcodespacerange\n"
+	for _, tc := range []struct {
+		name, content, want string
+	}{
+		{"overstated counts", "begincmap\n2 begincodespacerange <00> <ff> endcodespacerange\n" +
+			"100 beginbfchar <41> <0058> <42> <0059> endbfchar\n" +
+			"9223372036854775807 beginbfrange <43> <44> <005a> endbfrange\nendcmap", "XYZ["},
+		{"incomplete trailing entry", space + "3 beginbfchar <41> <0058> <42> <0059> <43> endbfchar", "XY\ufffd\ufffd"},
+		{"negative", space + "-1 beginbfchar <41> <0058> endbfchar", ""},
+		{"stack below base", "begincmap\n" + space + "1 beginbfchar pop endbfchar\n1 beginbfchar <41> <0058> endbfchar", ""},
+		{"nested", space + "2 beginbfchar 1 beginbfchar <41> <0058> endbfchar", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := readCmap(rawStream(tc.content))
+			if tc.want == "" {
+				if m != nil {
+					t.Fatal("accepted a broken section")
+				}
+				return
+			}
+			if m == nil {
+				t.Fatal("lost complete entries")
+			}
+			if got := m.Decode("ABCD"); got != tc.want {
+				t.Errorf("Decode = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -342,11 +442,8 @@ func TestTruncatedToUnicodeFallsBackToEncoding(t *testing.T) {
 	}
 }
 
-// TestHugeCMapCountRejected verifies that an absurd entry count in a CMap
-// section is rejected instead of looping (Pop on an exhausted stack returns
-// zero values, so an unchecked count lets a tiny stream allocate unbounded
-// entries).
-func TestHugeCMapCountRejected(t *testing.T) {
+// A large count with no operands must leave the CMap empty.
+func TestHugeCMapCountWithoutEntries(t *testing.T) {
 	toUnicode := "begincmap\n" +
 		"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n" +
 		"9223372036854775807 beginbfchar\nendbfchar\n" +
@@ -458,25 +555,18 @@ func TestMissingSectionOperandRejected(t *testing.T) {
 	}
 }
 
-func TestCmapDecodeOddLengthDst(t *testing.T) {
-	// A destination that decodes to no UTF-16 units (a single malformed
-	// byte) must yield noRune, not silently delete the source character.
-	m := &cmap{
-		bfchar: []bfchar{{orig: "\x01", repl: "Z"}},
-	}
-	m.space[0] = []byteRange{{low: "\x00", high: "\xff"}}
-	if got := m.Decode("\x01"); got != string(noRune) {
-		t.Fatalf("Decode(0x01) = %q, want %q", got, string(noRune))
-	}
-}
-
-func TestUtf16DecodeOddLength(t *testing.T) {
-	// A trailing odd byte must be dropped, not panic on s[i+1].
-	if got := utf16Decode("Z"); got != "" {
-		t.Fatalf("utf16Decode(%q) = %q, want %q", "Z", got, "")
-	}
-	if got := utf16Decode("\x00AZ"); got != "A" {
-		t.Fatalf("utf16Decode(%q) = %q, want %q", "\x00AZ", got, "A")
+func TestCmapDestination(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", ""},
+		{"Z", "\ufffd"},
+		{"\x00AZ", "\ufffd"},
+		{"\x00f\x00i", "fi"},
+		{"\xd8\x3d\xde\x00", "😀"},
+		{"\xd8\x3d", "\ufffd"},
+	} {
+		if got := cmapDestination(tc.raw); got != tc.want {
+			t.Errorf("cmapDestination(%x) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
 
@@ -527,4 +617,35 @@ func fontPDF(fontEntries, text, toUnicode string) []byte {
 	}
 	fmt.Fprintf(&pdf, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefOffset)
 	return pdf.Bytes()
+}
+
+func BenchmarkCmapDecode(b *testing.B) {
+	const space = "1 begincodespacerange <00> <ff> endcodespacerange\n"
+	var chars strings.Builder
+	for i := 0; i < 1024; i++ {
+		fmt.Fprintf(&chars, "1 beginbfchar <%04x> <0041> endbfchar\n", i)
+	}
+	for _, tc := range []struct {
+		name, encoding, cmap, raw string
+	}{
+		{"Partial", "WinAnsiEncoding", space + "1 beginbfchar <01> <00660069> endbfchar", "\x01nd the text "},
+		{"Ranges", "WinAnsiEncoding", space + "1 beginbfrange <61> <7a> <0041> endbfrange", "the quick brown fox "},
+		{"CID", "Identity-H", "1 begincodespacerange <0000> <ffff> endcodespacerange\n" + chars.String(), "\x00\x00\x02\x00\x03\xff"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := fontPDF("/Encoding /"+tc.encoding, "()", tc.cmap)
+			r, err := NewReader(bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				b.Fatal(err)
+			}
+			f := r.Page(1).Font("F1")
+			enc := f.Encoder()
+			raw := strings.Repeat(tc.raw, 128)
+			b.SetBytes(int64(len(raw)))
+			b.ReportAllocs()
+			for b.Loop() {
+				enc.Decode(raw)
+			}
+		})
+	}
 }

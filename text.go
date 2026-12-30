@@ -46,8 +46,8 @@ func isUTF16(s string) bool {
 
 func utf16Decode(s string) string {
 	var u []uint16
-	// i+1 < len(s) drops a trailing odd byte, which malformed CMap
-	// destinations can produce; indexing s[i+1] would panic on it.
+	// Skip an incomplete trailing unit. CMap destinations have their
+	// own stricter length check in cmapDestination.
 	for i := 0; i+1 < len(s); i += 2 {
 		u = append(u, uint16(s[i])<<8|uint16(s[i+1]))
 	}
@@ -161,7 +161,7 @@ var macRomanEncoding = [256]rune{
 }
 
 // identityEncoding maps each byte to the rune with the same value. It is
-// the fallback base for symbolic fonts whose built-in encoding is unknown.
+// the fallback base for Type3 and symbolic fonts without a known base.
 var identityEncoding = func() (t [256]rune) {
 	for i := range t {
 		t[i] = rune(i)

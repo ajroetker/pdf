@@ -11,6 +11,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -264,20 +265,22 @@ func (f *Font) Encoder() TextEncoding {
 }
 
 func (f Font) getEncoder() TextEncoding {
-	// Check ToUnicode first - it's the authoritative character mapping
-	// per PDF spec and takes precedence over Encoding
-	toUnicode := f.V.Key("ToUnicode")
-	if toUnicode.Kind() == Stream {
+	// ToUnicode takes precedence for each code it maps. Some fonts supply
+	// just the ligatures, so keep the font's normal decoder for the gaps.
+	fallback := f.encoding()
+	if toUnicode := f.V.Key("ToUnicode"); toUnicode.Kind() == Stream {
 		if m := readCmap(toUnicode); m != nil {
+			m.fallback = fallback
 			return m
 		}
-		// ToUnicode stream exists but failed to parse - fall through to Encoding
 		if DebugOn {
 			println("ToUnicode stream failed to parse, falling back to Encoding")
 		}
 	}
+	return fallback
+}
 
-	// Fall back to Encoding-based decoding
+func (f Font) encoding() TextEncoding {
 	enc := f.V.Key("Encoding")
 	switch enc.Kind() {
 	case Name:
@@ -287,11 +290,7 @@ func (f Font) getEncoder() TextEncoding {
 		case "MacRomanEncoding":
 			return &byteEncoder{&macRomanEncoding}
 		case "Identity-H":
-			// Identity-H is a 2-byte CMap for Type0/CID fonts; without a
-			// usable ToUnicode there is no byte-to-rune table to apply, and
-			// decoding byte-by-byte would produce garbage. Pass the raw
-			// bytes through; proper CID decoding is out of scope here.
-			return &nopEncoder{}
+			return &identityHEncoder{}
 		case "UniGB-UCS2-H":
 			return &ucs2Encoder{}
 		case "GBK-EUC-H", "GBK-EUC-V":
@@ -306,7 +305,7 @@ func (f Font) getEncoder() TextEncoding {
 			return &nopEncoder{}
 		}
 	case Dict:
-		return newDictEncoder(enc, f.isSymbolic())
+		return newDictEncoder(enc, f.V.Key("Subtype").Name() == "Type3" || f.isSymbolic())
 	case Null:
 		return &byteEncoder{&pdfDocEncoding}
 	default:
@@ -317,22 +316,22 @@ func (f Font) getEncoder() TextEncoding {
 	}
 }
 
-// dictEncoder handles fonts with Encoding dictionaries containing
-// BaseEncoding and/or Differences arrays per PDF spec section 9.6.6.
-type dictEncoder struct {
-	table [256]rune // combined encoding table
-}
-
 // isSymbolic reports whether the font uses a symbolic character set
 // (PDF 32000-1:2008, section 9.8.2): the FontDescriptor's Symbolic flag
 // (bit 3) is set and its Nonsymbolic flag (bit 6) is not. Fonts without
 // a FontDescriptor are symbolic only if they are the standard Symbol or
 // ZapfDingbats fonts.
 func (f Font) isSymbolic() bool {
-	if flags := f.V.Key("FontDescriptor").Key("Flags"); flags.Kind() == Integer {
-		const symbolic, nonsymbolic = 1 << 2, 1 << 5
-		v := flags.Int64()
-		return v&symbolic != 0 && v&nonsymbolic == 0
+	const symbolic, nonsymbolic = 1 << 2, 1 << 5
+	flags := f.V.Key("FontDescriptor").Key("Flags")
+	switch flags.Kind() {
+	case Integer:
+		return flags.Int64()&(symbolic|nonsymbolic) == symbolic
+	case Real:
+		// Some producers write an integer bitmask as a real, e.g. 4.0.
+		if v := int64(flags.Float64()); float64(v) == flags.Float64() {
+			return v&(symbolic|nonsymbolic) == symbolic
+		}
 	}
 	baseFont := f.BaseFont()
 	if i := strings.IndexByte(baseFont, '+'); i == 6 { // subset tag, e.g. ABCDEF+Symbol
@@ -341,14 +340,10 @@ func (f Font) isSymbolic() bool {
 	return baseFont == "Symbol" || baseFont == "ZapfDingbats"
 }
 
-// newDictEncoder creates an encoder from an Encoding dictionary.
-// It first applies BaseEncoding, then overlays any Differences. When
-// BaseEncoding is absent the base is StandardEncoding for nonsymbolic
-// fonts and the raw byte value for symbolic ones (see below).
-func newDictEncoder(enc Value, symbolic bool) *dictEncoder {
-	e := &dictEncoder{}
-
-	// Start with base encoding
+// newDictEncoder overlays Differences on the base table once per font.
+// For Type3 and symbolic fonts we cannot infer the built-in encoding,
+// so preserve the byte values unless the font provides an explicit base.
+func newDictEncoder(enc Value, preserveBytes bool) *byteEncoder {
 	baseEnc := enc.Key("BaseEncoding")
 	var baseTable *[256]rune
 	switch baseEnc.Name() {
@@ -370,56 +365,40 @@ func newDictEncoder(enc Value, symbolic bool) *dictEncoder {
 		}
 		baseTable = &standardEncoding
 	default:
-		// Per PDF spec (9.6.6.1), if BaseEncoding is absent the base is
-		// StandardEncoding for nonsymbolic fonts and the font program's
-		// built-in encoding for symbolic ones. We don't parse font
-		// programs, so for symbolic fonts pass codes outside Differences
-		// through as their raw byte value, as this decoder did before
-		// BaseEncoding support; StandardEncoding would turn most of them
-		// (including all of 0x80-0x9F) into U+FFFD.
-		if symbolic {
+		if preserveBytes {
 			baseTable = &identityEncoding
 		} else {
 			baseTable = &standardEncoding
 		}
 	}
-	copy(e.table[:], baseTable[:])
-
-	// Apply Differences array on top
-	// Format: [firstCode /name1 /name2 ... nextCode /nameN ...]
+	// Differences has the form [firstCode /name1 /name2 ... nextCode /nameN ...].
 	diff := enc.Key("Differences")
-	if diff.Kind() == Array {
-		code := -1
-		for j := 0; j < diff.Len(); j++ {
-			x := diff.Index(j)
-			if x.Kind() == Integer {
-				code = int(x.Int64())
-				continue
-			}
-			if x.Kind() == Name {
-				if code >= 0 && code < 256 {
-					if glyphName := x.Name(); glyphName == ".notdef" {
-						e.table[code] = noRune
-					} else if r := nameToRune[glyphName]; r != 0 {
-						e.table[code] = r
-					}
+	if diff.Len() == 0 {
+		return &byteEncoder{baseTable}
+	}
+	table := *baseTable
+	code := -1
+	for j := 0; j < diff.Len(); j++ {
+		x := diff.Index(j)
+		if x.Kind() == Integer {
+			code = int(x.Int64())
+			continue
+		}
+		if x.Kind() == Name {
+			if code >= 0 && code < 256 {
+				if glyphName := x.Name(); glyphName == ".notdef" {
+					table[code] = noRune
+				} else if r := nameToRune[glyphName]; r != 0 {
+					table[code] = r
 				}
-				// Advance even when code is out of range so that a bad
-				// start code doesn't shift or drop later entries.
-				code++
 			}
+			// Advance even when code is out of range so that a bad
+			// start code doesn't shift or drop later entries.
+			code++
 		}
 	}
 
-	return e
-}
-
-func (e *dictEncoder) Decode(raw string) (text string) {
-	r := make([]rune, 0, len(raw))
-	for i := 0; i < len(raw); i++ {
-		r = append(r, e.table[raw[i]])
-	}
-	return string(r)
+	return &byteEncoder{&table}
 }
 
 // A TextEncoding represents a mapping between
@@ -435,6 +414,14 @@ type nopEncoder struct {
 
 func (e *nopEncoder) Decode(raw string) (text string) {
 	return raw
+}
+
+// Identity-H identifies glyphs by two-byte CID. Without a Unicode
+// mapping each CID (including a truncated final one) is unresolved.
+type identityHEncoder struct{}
+
+func (*identityHEncoder) Decode(raw string) string {
+	return strings.Repeat(string(noRune), len(raw)/2+len(raw)%2)
 }
 
 type ucs2Encoder struct{}
@@ -469,22 +456,18 @@ type byteEncoder struct {
 	table *[256]rune
 }
 
-func (e *byteEncoder) Decode(raw string) (text string) {
-	r := make([]rune, 0, len(raw))
+func (e *byteEncoder) Decode(raw string) string {
+	var out strings.Builder
+	out.Grow(len(raw))
 	for i := 0; i < len(raw); i++ {
-		r = append(r, e.table[raw[i]])
+		out.WriteRune(e.table[raw[i]])
 	}
-	return string(r)
+	return out.String()
 }
 
 type byteRange struct {
 	low  string
 	high string
-}
-
-type bfchar struct {
-	orig string
-	repl string
 }
 
 type bfrange struct {
@@ -494,82 +477,187 @@ type bfrange struct {
 }
 
 type cmap struct {
-	space   [4][]byteRange // codespace range
-	bfrange []bfrange
-	bfchar  []bfchar
+	space    [4][]byteRange
+	bfchar   map[string]string // source bytes to UTF-8, including explicit empty mappings
+	bfrange  []bfrange
+	fallback TextEncoding
+
+	// Computed once when parsing the CMap.
+	width      int   // nonzero for a single full-width codespace
+	rangeOrder []int // ranges in source-code order, nil for overlapping ranges
 }
 
-// appendDecoded appends the UTF-16BE decoding of s to r. A non-empty s that
-// decodes to nothing (e.g. a malformed single-byte destination) appends
-// noRune so the source character isn't silently deleted; a genuinely empty
-// destination still maps to nothing.
-func appendDecoded(r []rune, s string) []rune {
-	if d := utf16Decode(s); d != "" || s == "" {
-		return append(r, []rune(d)...)
+// A CMap destination must be a complete UTF-16BE string. An explicit
+// empty string maps to nothing, while an incomplete one maps to U+FFFD.
+func cmapDestination(s string) string {
+	if len(s)%2 != 0 {
+		return string(noRune)
 	}
-	return append(r, noRune)
+	if len(s) == 2 {
+		return string(rune(beUint(s)))
+	}
+	return utf16Decode(s)
 }
 
-func (m *cmap) Decode(raw string) (text string) {
-	var r []rune
-Parse:
-	for len(raw) > 0 {
-		for n := 1; n <= 4 && n <= len(raw); n++ { // number of digits in character replacement (1-4 possible)
-			for _, space := range m.space[n-1] { // find matching codespace Ranges for number of digits
-				if space.low <= raw[:n] && raw[:n] <= space.high { // see if value is in range
-					text := raw[:n]
-					raw = raw[n:]
-					for _, bfchar := range m.bfchar { // check for matching bfchar
-						if len(bfchar.orig) == n && bfchar.orig == text {
-							r = appendDecoded(r, bfchar.repl)
-							continue Parse
-						}
-					}
-					for _, bfrange := range m.bfrange { // check for matching bfrange
-						if len(bfrange.lo) == n && bfrange.lo <= text && text <= bfrange.hi {
-							if bfrange.dst.Kind() == String {
-								s := bfrange.dst.RawString()
-								if len(s) == 0 { // malformed: nothing to scale below
-									r = append(r, noRune)
-									continue Parse
-								}
-								if bfrange.lo != text { // value isn't at the beginning of the range so scale result
-									s = addOffset(s, beUint(text)-beUint(bfrange.lo))
-								}
-								r = appendDecoded(r, s)
-								continue Parse
-							}
-							if bfrange.dst.Kind() == Array {
-								n := text[len(text)-1] - bfrange.lo[len(bfrange.lo)-1]
-								v := bfrange.dst.Index(int(n))
-								if v.Kind() == String {
-									r = appendDecoded(r, v.RawString())
-									continue Parse
-								}
-								if DebugOn {
-									fmt.Printf("array %v\n", bfrange.dst)
-								}
-							} else {
-								if DebugOn {
-									fmt.Printf("unknown dst %v\n", bfrange.dst)
-								}
-							}
-							r = append(r, noRune)
-							continue Parse
-						}
-					}
-					r = append(r, noRune)
-					continue Parse
-				}
+func (r *bfrange) writeTo(out *strings.Builder, code string) {
+	offset := beUint(code) - beUint(r.lo)
+	switch r.dst.Kind() {
+	case String:
+		s := r.dst.RawString()
+		switch {
+		case len(s) == 0 || len(s)%2 != 0:
+			out.WriteRune(noRune)
+		case len(s) == 2:
+			// The common case is one code unit. Add with the same
+			// fixed-width wraparound as addOffset, without allocating.
+			out.WriteRune(rune(uint16(beUint(s) + offset)))
+		default:
+			out.WriteString(cmapDestination(addOffset(s, offset)))
+		}
+	case Array:
+		if v := r.dst.Index(int(offset)); v.Kind() == String {
+			out.WriteString(cmapDestination(v.RawString()))
+		} else {
+			out.WriteRune(noRune)
+		}
+	default:
+		out.WriteRune(noRune)
+	}
+}
+
+func (m *cmap) codeLen(raw string) int {
+	if m.width != 0 {
+		if len(raw) < m.width {
+			return 0
+		}
+		return m.width
+	}
+	for n := 1; n <= len(m.space) && n <= len(raw); n++ {
+		for _, space := range m.space[n-1] {
+			if space.low <= raw[:n] && raw[:n] <= space.high {
+				return n
 			}
 		}
-		if DebugOn {
-			println("no code space found")
-		}
-		r = append(r, noRune)
-		raw = raw[1:]
 	}
-	return string(r)
+	return 0
+}
+
+// Order disjoint ranges for binary search without expanding them into
+// individual codes. Keep the original first-match order for overlaps.
+func (m *cmap) indexRanges() {
+	if len(m.bfrange) < 2 {
+		return
+	}
+	order := make([]int, len(m.bfrange))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := m.bfrange[order[i]].lo, m.bfrange[order[j]].lo
+		return len(a) < len(b) || len(a) == len(b) && a < b
+	})
+	for i := 1; i < len(order); i++ {
+		prev, next := m.bfrange[order[i-1]].hi, m.bfrange[order[i]].lo
+		if len(prev) == len(next) && prev >= next {
+			return
+		}
+	}
+	m.rangeOrder = order
+}
+
+func (m *cmap) findRange(code string) *bfrange {
+	if order := m.rangeOrder; order != nil {
+		i := sort.Search(len(order), func(i int) bool {
+			hi := m.bfrange[order[i]].hi
+			return len(hi) > len(code) || len(hi) == len(code) && hi >= code
+		})
+		if i < len(order) {
+			r := &m.bfrange[order[i]]
+			if len(r.lo) == len(code) && r.lo <= code {
+				return r
+			}
+		}
+		return nil
+	}
+	for i := range m.bfrange {
+		r := &m.bfrange[i]
+		if len(r.lo) == len(code) && r.lo <= code && code <= r.hi {
+			return r
+		}
+	}
+	return nil
+}
+
+// Outside the ToUnicode codespace, advance by a whole character in the
+// underlying encoding so a trail byte cannot be mistaken for a new code.
+func (m *cmap) fallbackLen(raw string) int {
+	switch enc := m.fallback.(type) {
+	case *identityHEncoder, *ucs2Encoder:
+		return min(2, len(raw))
+	case *xTextEncoder:
+		if enc.enc == simplifiedchinese.GBK && len(raw) >= 2 &&
+			0x81 <= raw[0] && raw[0] <= 0xfe &&
+			0x40 <= raw[1] && raw[1] <= 0xfe && raw[1] != 0x7f {
+			return 2
+		}
+	}
+	return 1
+}
+
+func (m *cmap) Decode(raw string) string {
+	var out strings.Builder
+	out.Grow(len(raw))
+	// Decode contiguous gaps together. In particular, a GBK or UTF-16
+	// sequence may span multiple bytes outside a partial codespace.
+	start := 0
+	for i := 0; i < len(raw); {
+		n := m.codeLen(raw[i:])
+		var dst string
+		var mapped bool
+		var r *bfrange
+		if n != 0 {
+			code := raw[i : i+n]
+			dst, mapped = m.bfchar[code]
+			if !mapped && len(m.bfrange) != 0 {
+				r = m.findRange(code)
+			}
+		}
+
+		if !mapped && r == nil {
+			if n == 0 {
+				n = m.fallbackLen(raw[i:])
+			}
+			switch enc := m.fallback.(type) {
+			case *byteEncoder:
+				if n == 1 {
+					out.WriteRune(enc.table[raw[i]])
+				} else {
+					// A single-byte table cannot resolve a multibyte code.
+					out.WriteRune(noRune)
+				}
+			case nil, *nopEncoder, *identityHEncoder:
+				out.WriteRune(noRune)
+			default:
+				i += n
+				continue
+			}
+		} else {
+			if start < i {
+				out.WriteString(m.fallback.Decode(raw[start:i]))
+			}
+			if r != nil {
+				r.writeTo(&out, raw[i:i+n])
+			} else {
+				out.WriteString(dst)
+			}
+		}
+		i += n
+		start = i
+	}
+	if start < len(raw) {
+		out.WriteString(m.fallback.Decode(raw[start:]))
+	}
+	return out.String()
 }
 
 func readCmap(toUnicode Value) (cm *cmap) {
@@ -585,26 +673,28 @@ func readCmap(toUnicode Value) (cm *cmap) {
 			cm = nil
 		}
 	}()
-	n := -1
-	section := "" // begin/end section currently open, if any
-	base := 0     // stack depth when the current section began
 	var m cmap
+	var section string
+	var n int64
+	var base int
 	ok := true
-	// badSection reports (and rejects) an end operator whose section
-	// doesn't match the innermost begin, or whose declared entry count is
-	// negative or larger than the operands pushed since the begin (each
-	// entry pops `operands` values). The count comes from untrusted input,
-	// so looping on it unchecked lets a tiny stream allocate unbounded
-	// entries from Pop's zero values.
-	badSection := func(stk *Stack, want string, operands int) bool {
-		if section != want || n < 0 || n > (stk.Len()-base)/operands {
+	// Bound the count by complete entries in this section alone. Discard
+	// any incomplete tail before popping so it cannot shift the good pairs
+	// or triples. Only convert to int after bounding by the stack size.
+	endSection := func(stk *Stack, want string, operands int) bool {
+		if section != want || n < 0 || stk.Len() < base {
 			if DebugOn {
 				println("bad", want, "section")
 			}
 			ok = false
-			return true
+			return false
 		}
-		return false
+		n = min(n, int64((stk.Len()-base)/operands))
+		for stk.Len() > base+int(n)*operands {
+			stk.Pop()
+		}
+		section = ""
+		return true
 	}
 	Interpret(toUnicode, func(stk *Stack, op string) {
 		if !ok {
@@ -619,15 +709,19 @@ func readCmap(toUnicode Value) (cm *cmap) {
 			stk.Push(newDict())
 		case "endcmap":
 			stk.Pop()
-		case "begincodespacerange":
-			n = int(stk.Pop().Int64())
-			base = stk.Len()
-			section = "codespacerange"
-		case "endcodespacerange":
-			if badSection(stk, "codespacerange", 2) {
+		case "begincodespacerange", "beginbfchar", "beginbfrange":
+			count := stk.Pop()
+			if section != "" || count.Kind() != Integer {
+				ok = false
 				return
 			}
-			for i := 0; i < n; i++ {
+			section = strings.TrimPrefix(op, "begin")
+			n, base = count.Int64(), stk.Len()
+		case "endcodespacerange":
+			if !endSection(stk, "codespacerange", 2) {
+				return
+			}
+			for range n {
 				hi, lo := stk.Pop().RawString(), stk.Pop().RawString()
 				if len(lo) == 0 || len(lo) > len(m.space) || len(lo) != len(hi) {
 					if DebugOn {
@@ -638,33 +732,35 @@ func readCmap(toUnicode Value) (cm *cmap) {
 				}
 				m.space[len(lo)-1] = append(m.space[len(lo)-1], byteRange{lo, hi})
 			}
-			n, section = -1, ""
-		case "beginbfchar":
-			n = int(stk.Pop().Int64())
-			base = stk.Len()
-			section = "bfchar"
 		case "endbfchar":
-			if badSection(stk, "bfchar", 2) {
+			if !endSection(stk, "bfchar", 2) {
 				return
 			}
-			for i := 0; i < n; i++ {
-				repl, orig := stk.Pop().RawString(), stk.Pop().RawString()
-				m.bfchar = append(m.bfchar, bfchar{orig, repl})
+			if m.bfchar == nil {
+				m.bfchar = make(map[string]string, int(n))
 			}
-			n, section = -1, ""
-		case "beginbfrange":
-			n = int(stk.Pop().Int64())
-			base = stk.Len()
-			section = "bfrange"
+			for range n {
+				repl, orig := stk.Pop(), stk.Pop().RawString()
+				if _, exists := m.bfchar[orig]; exists || len(orig) == 0 || len(orig) > len(m.space) {
+					continue
+				}
+				if repl.Kind() == String {
+					m.bfchar[orig] = cmapDestination(repl.RawString())
+				} else {
+					m.bfchar[orig] = string(noRune)
+				}
+			}
 		case "endbfrange":
-			if badSection(stk, "bfrange", 3) {
+			if !endSection(stk, "bfrange", 3) {
 				return
 			}
-			for i := 0; i < n; i++ {
+			for range n {
 				dst, srcHi, srcLo := stk.Pop(), stk.Pop().RawString(), stk.Pop().RawString()
+				if len(srcLo) == 0 || len(srcLo) > len(m.space) || len(srcLo) != len(srcHi) || srcLo > srcHi {
+					continue
+				}
 				m.bfrange = append(m.bfrange, bfrange{srcLo, srcHi, dst})
 			}
-			n, section = -1, ""
 		case "defineresource":
 			stk.Pop().Name() // category
 			value := stk.Pop()
@@ -683,18 +779,21 @@ func readCmap(toUnicode Value) (cm *cmap) {
 		return nil
 	}
 	if len(m.bfchar) == 0 && len(m.bfrange) == 0 {
-		// No mapping data at all: report failure so the caller falls
-		// back to the font's /Encoding instead of decoding every code
-		// to the replacement character.
 		return nil
 	}
-	for _, space := range m.space {
-		if len(space) > 0 {
-			return &m
+	for i, space := range m.space {
+		if len(space) == 0 {
+			continue
 		}
+		// A full range at the shortest width always matches first.
+		width := i + 1
+		if len(space) == 1 && space[0].low == "\x00\x00\x00\x00"[:width] && space[0].high == "\xff\xff\xff\xff"[:width] {
+			m.width = width
+		}
+		m.indexRanges()
+		return &m
 	}
-	// Mappings without any codespace range can never match a code, which
-	// would also decode everything to the replacement character.
+	// Mappings without a codespace range can never match.
 	return nil
 }
 
@@ -780,11 +879,13 @@ func recoverTo(err *error, reset func()) {
 
 // decodeText decodes raw font code points with enc and returns UTF-8 text.
 func decodeText(enc TextEncoding, raw string) string {
-	var b strings.Builder
-	for _, ch := range enc.Decode(raw) {
-		b.WriteRune(ch)
+	text := enc.Decode(raw)
+	if utf8.ValidString(text) {
+		return text
 	}
-	return b.String()
+	// Pass-through encodings can return invalid bytes. Keep one
+	// replacement character per invalid byte, as in a range loop.
+	return string([]rune(text))
 }
 
 // GetPlainText returns the page's all text without format.
@@ -803,10 +904,7 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 		fonts = p.fontCache()
 	}
 
-	var textBuilder bytes.Buffer
-	showText := func(s string) {
-		textBuilder.WriteString(s)
-	}
+	var textBuilder strings.Builder
 	showEncodedText := func(s string) {
 		textBuilder.WriteString(decodeText(enc, s))
 	}
@@ -819,10 +917,8 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 			// Easier debug
 			// fmt.Println("<DEBUG><op>", op, "</op><args>", args, "</args>")
 			return
-		case "BT": // add a space between text objects
-			showText("\n")
-		case "T*": // move to start of next line
-			showEncodedText("\n")
+		case "BT", "T*": // a layout break is not an encoded glyph
+			textBuilder.WriteByte('\n')
 		case "Tf": // set text font and size
 			if len(args) != 2 {
 				panic("bad TL")
@@ -1059,9 +1155,8 @@ func (p Page) Content() Content {
 	}
 
 	var text []Text
-	showText := func(s string) {
+	showText := func(s, decoded string) {
 		n := 0
-		decoded := enc.Decode(s)
 		for _, ch := range decoded {
 			var w0 float64
 			if n < len(s) {
@@ -1081,6 +1176,10 @@ func (p Page) Content() Content {
 			tx *= g.Th
 			g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
 		}
+	}
+
+	showEncodedText := func(s string) {
+		showText(s, enc.Decode(s))
 	}
 
 	var rect []Rect
@@ -1210,20 +1309,20 @@ func (p Page) Content() Content {
 			if len(args) != 1 {
 				panic("bad Tj operator")
 			}
-			showText(args[0].RawString())
+			showEncodedText(args[0].RawString())
 
 		case "TJ": // show text, allowing individual glyph positioning
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
 				x := v.Index(i)
 				if x.Kind() == String {
-					showText(x.RawString())
+					showEncodedText(x.RawString())
 				} else {
 					tx := -x.Float64() / 1000 * g.Tfs * g.Th
 					g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(g.Tm)
 				}
 			}
-			showText("\n")
+			showText("", "\n")
 
 		case "TL": // set text leading
 			if len(args) != 1 {

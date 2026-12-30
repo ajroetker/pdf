@@ -94,12 +94,10 @@ func TestDictEncoder(t *testing.T) {
 }
 
 func TestCmapDecodeBFChar(t *testing.T) {
-	m := &cmap{
-		space:  [4][]byteRange{},
-		bfchar: []bfchar{{orig: "\x00\x01", repl: "\x00A"}}, // 0x0001 -> UTF-16BE "A"
+	m := readCmap(rawStream("1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar"))
+	if m == nil {
+		t.Fatal("failed to parse bfchar")
 	}
-	m.space[1] = []byteRange{{low: "\x00\x00", high: "\xff\xff"}}
-
 	if got := m.Decode("\x00\x01\x00\x01"); got != "AA" {
 		t.Fatalf("Decode = %q, want %q", got, "AA")
 	}
